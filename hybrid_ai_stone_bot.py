@@ -50,6 +50,13 @@ class HybridAIStoneBot:
         self.detection_interval = 8.0
         self.click_delay = 0.2  # Slightly slower for reliability
         self.confidence_threshold = 0.3
+        self.batch_size = 5  # Number of targets to select and click per detection cycle
+        self.use_adaptive_clicking = True  # Use re-detection to handle character movement
+        self.instant_clicking = False  # Remove all delays for maximum speed
+        self.ultra_instant = False  # Ultra instant mode - zero delays, no movement compensation
+        self.coordinate_compensation = True  # Calculate movement offset instead of re-detection
+        self.movement_factor = 0.1  # How much coordinates shift based on character movement (0.0-1.0)
+        self.shift_held = False  # Track if shift key is currently held down
         
         # Game window detection (from your existing system)
         self.target_window = None
@@ -238,6 +245,403 @@ class HybridAIStoneBot:
             print(f"❌ Error parsing AI predictions: {e}")
             return []
     
+    def calculate_stone_proximity(self, detection):
+        """Calculate stone proximity score (higher = closer/better target)"""
+        center = detection['center']
+        bbox = detection['bbox']
+        confidence = detection['confidence']
+        
+        x, y = center
+        _, _, width, height = bbox
+        
+        # Get screen dimensions for calculations
+        screen_width, screen_height = pyautogui.size()
+        
+        # Method 1: Size-based proximity (larger stones are closer)
+        stone_area = width * height
+        max_area = (screen_width * 0.2) * (screen_height * 0.2)  # Assume max stone is 20% of screen
+        size_score = min(stone_area / max_area, 1.0) * 100
+        
+        # Method 2: Distance from bottom-center of screen (closer to bottom = closer to player)
+        center_x = screen_width / 2
+        bottom_y = screen_height * 0.8  # Consider bottom 80% as "close"
+        
+        # Distance from bottom-center point
+        distance_from_bottom_center = ((x - center_x) ** 2 + (y - bottom_y) ** 2) ** 0.5
+        max_distance = ((screen_width/2) ** 2 + (screen_height * 0.2) ** 2) ** 0.5
+        distance_score = max(0, (1 - (distance_from_bottom_center / max_distance))) * 100
+        
+        # Method 3: Y-position score (lower Y = farther, higher Y = closer to player)
+        # In most games, stones at bottom of screen are closer
+        y_score = (y / screen_height) * 50
+        
+        # Combined proximity score
+        proximity_score = (size_score * 0.4) + (distance_score * 0.4) + (y_score * 0.2) + (confidence * 50)
+        
+        return proximity_score
+    
+    def select_best_targets(self, detections, max_targets=5):
+        """Select the best targets based on proximity and sort them"""
+        if not detections:
+            return []
+        
+        # Calculate proximity scores for all detections
+        scored_detections = []
+        for detection in detections:
+            proximity_score = self.calculate_stone_proximity(detection)
+            scored_detections.append({
+                **detection,
+                'proximity_score': proximity_score
+            })
+        
+        # Sort by proximity score (highest first = closest stones)
+        scored_detections.sort(key=lambda x: x['proximity_score'], reverse=True)
+        
+        # Take top N targets
+        best_targets = scored_detections[:max_targets]
+        
+        print(f"🎯 Selected {len(best_targets)} best targets from {len(detections)} detections:")
+        for i, target in enumerate(best_targets, 1):
+            center = target['center']
+            bbox = target['bbox']
+            print(f"   {i}. Score: {target['proximity_score']:.1f}, Size: {bbox[2]}x{bbox[3]}, Pos: {center}, Conf: {target['confidence']:.3f}")
+        
+        # Debug: Show all detections if batch size is not met
+        if len(best_targets) < max_targets and len(detections) > len(best_targets):
+            print(f"⚠️ DEBUG: Only selected {len(best_targets)} targets but {len(detections)} detections available")
+            print(f"   Max targets requested: {max_targets}")
+            print(f"   All detections:")
+            for i, det in enumerate(detections, 1):
+                center = det['center']
+                bbox = det['bbox']
+                print(f"     {i}. Pos: {center}, Size: {bbox[2]}x{bbox[3]}, Conf: {det['confidence']:.3f}")
+        
+        return best_targets
+    
+    def hold_shift_key(self):
+        """Hold the shift key down for the entire detection cycle"""
+        if not self.shift_held:
+            try:
+                import ctypes
+                user32 = ctypes.windll.user32
+                
+                # Get scan code for left shift
+                MAPVK_VK_TO_VSC = 0
+                shift_scan = user32.MapVirtualKeyW(0xA0, MAPVK_VK_TO_VSC)  # VK_LSHIFT
+                
+                # Press and hold shift key
+                user32.keybd_event(0xA0, shift_scan, 0, 0)  # VK_LSHIFT down
+                self.shift_held = True
+                print("🔑 Shift key held down for detection cycle")
+                
+            except Exception as e:
+                print(f"❌ Failed to hold shift key: {e}")
+                self.shift_held = False
+    
+    def release_shift_key(self):
+        """Release the shift key"""
+        if self.shift_held:
+            try:
+                import ctypes
+                user32 = ctypes.windll.user32
+                
+                # Get scan code for left shift
+                MAPVK_VK_TO_VSC = 0
+                shift_scan = user32.MapVirtualKeyW(0xA0, MAPVK_VK_TO_VSC)  # VK_LSHIFT
+                
+                # Release shift key
+                user32.keybd_event(0xA0, shift_scan, 0x0002, 0)  # VK_LSHIFT up with KEYEVENTF_KEYUP
+                self.shift_held = False
+                print("🔑 Shift key released")
+                
+            except Exception as e:
+                print(f"❌ Failed to release shift key: {e}")
+                self.shift_held = False
+    
+    def batch_click_stones(self, targets):
+        """Perform batch clicking of selected targets with movement compensation"""
+        if not targets:
+            return 0
+        
+        successful_clicks = 0
+        print(f"🚀 Starting adaptive batch click sequence for {len(targets)} targets...")
+        
+        # Strategy 1: Click closest targets first to minimize movement
+        # (targets are already sorted by proximity score)
+        
+        for i, target in enumerate(targets, 1):
+            center = target['center']
+            confidence = target.get('confidence', 0.5)
+            score = target.get('proximity_score', 0)
+            
+            print(f"   Target {i}/{len(targets)}: Score={score:.1f}, Conf={confidence:.3f}, Clicking {center}")
+            
+            # Smart Shift+Right click with anti-detection
+            if self.smart_click_stone(center, confidence):
+                successful_clicks += 1
+                print(f"   ✅ Target {i} clicked successfully")
+                
+                # After first click, character starts moving - use shorter delays
+                if i == 1:
+                    print("   📍 Character movement initiated, switching to rapid clicking mode")
+                    
+            else:
+                print(f"   ❌ Target {i} click failed")
+            
+            # Check for emergency stop between clicks
+            if self.check_emergency_stop():
+                print("   🛑 Emergency stop detected, aborting batch click")
+                break
+            
+            # Configurable delay system
+            if not self.instant_clicking and i == 1 and i < len(targets):
+                # Minimal delay after first click to let character start moving (only if not instant mode)
+                time.sleep(0.1)
+            # Otherwise no delays - maximum speed clicking
+        
+        print(f"🎯 Batch click completed: {successful_clicks}/{len(targets)} successful")
+        return successful_clicks
+    
+    def adaptive_batch_click_stones(self, targets):
+        """Alternative: Re-detect positions between clicks to handle movement"""
+        if not targets:
+            return 0
+        
+        successful_clicks = 0
+        print(f"🚀 Starting adaptive batch click with re-detection...")
+        
+        # Click first target normally
+        if targets:
+            first_target = targets[0]
+            center = first_target['center']
+            confidence = first_target.get('confidence', 0.5)
+            score = first_target.get('proximity_score', 0)
+            
+            print(f"   Primary target: Score={score:.1f}, Conf={confidence:.3f}, Clicking {center}")
+            
+            if self.smart_click_stone(center, confidence):
+                successful_clicks += 1
+                print(f"   ✅ Primary target clicked successfully")
+                
+                # Wait for character to start moving (only if not instant mode)
+                if not self.instant_clicking:
+                    time.sleep(0.3)
+                else:
+                    time.sleep(0.1)  # Minimal delay even in instant mode for re-detection
+                
+                # Quick re-detection for remaining targets
+                print("   🔄 Re-detecting remaining targets after movement...")
+                updated_detections = self.detect_stones_with_ai()
+                
+                if updated_detections and len(updated_detections) > 0:
+                    # Select best remaining targets (fewer since we already got one)
+                    remaining_targets = self.select_best_targets(updated_detections, max_targets=min(4, len(targets)-1))
+                    
+                    # Rapid click remaining targets
+                    for i, target in enumerate(remaining_targets, 2):
+                        center = target['center']
+                        confidence = target.get('confidence', 0.5)
+                        score = target.get('proximity_score', 0)
+                        
+                        print(f"   Target {i}: Score={score:.1f}, Conf={confidence:.3f}, Clicking {center}")
+                        
+                        if self.smart_click_stone(center, confidence):
+                            successful_clicks += 1
+                            print(f"   ✅ Target {i} clicked successfully")
+                        
+                        # Check for emergency stop
+                        if self.check_emergency_stop():
+                            break
+                        
+                        # No delay for maximum speed clicking
+                        # Removed all delays for instant clicking
+                else:
+                    print("   ⚠️ No targets found in re-detection")
+            else:
+                print(f"   ❌ Primary target click failed")
+        
+        print(f"🎯 Adaptive batch click completed: {successful_clicks} successful")
+        return successful_clicks
+    
+    def coordinate_compensation_batch_click(self, targets):
+        """Batch click with coordinate compensation based on character movement"""
+        if not targets:
+            return 0
+        
+        successful_clicks = 0
+        print(f"🚀 Starting coordinate compensation batch click for {len(targets)} targets...")
+        
+        if self.instant_clicking:
+            # True instant mode: Click all targets with zero delays
+            print("   ⚡ INSTANT MODE: Clicking all targets with zero delays")
+            
+            # Click all targets as fast as possible
+            for i, target in enumerate(targets, 1):
+                center = target['center']
+                confidence = target.get('confidence', 0.5)
+                score = target.get('proximity_score', 0)
+                
+                print(f"   Target {i}/{len(targets)}: Score={score:.1f}, Conf={confidence:.3f}, Clicking {center}")
+                
+                if self.smart_click_stone(center, confidence):
+                    successful_clicks += 1
+                    print(f"   ✅ Target {i} clicked successfully")
+                else:
+                    print(f"   ❌ Target {i} click failed")
+                
+                # Check for emergency stop (only check, no delay)
+                if self.check_emergency_stop():
+                    print("   🛑 Emergency stop detected, aborting batch click")
+                    break
+                
+                # ZERO delay between clicks - maximum speed
+                # No time.sleep() calls in instant mode
+        
+        else:
+            # Compensation mode: Calculate movement offset after first click
+            if targets:
+                # Click first target and record position
+                first_target = targets[0]
+                initial_center = first_target['center']
+                confidence = first_target.get('confidence', 0.5)
+                score = first_target.get('proximity_score', 0)
+                
+                print(f"   Primary target: Score={score:.1f}, Conf={confidence:.3f}, Clicking {initial_center}")
+                
+                # Record mouse position before click
+                initial_mouse_pos = pyautogui.position()
+                
+                if self.smart_click_stone(initial_center, confidence):
+                    successful_clicks += 1
+                    print(f"   ✅ Primary target clicked successfully")
+                    
+                    # Wait for character to start moving
+                    time.sleep(0.2)
+                    
+                    # Calculate movement offset by checking current mouse/screen position
+                    # In most games, the character moves toward the clicked position
+                    # We can estimate the movement direction and distance
+                    
+                    # For remaining targets, apply coordinate compensation
+                    if len(targets) > 1:
+                        print("   📐 Calculating coordinate compensation for remaining targets...")
+                        
+                        # Estimate movement vector (simplified approach)
+                        # Assume character moves toward first target, affecting all coordinates
+                        movement_factor = self.movement_factor  # Use configured movement factor
+                        
+                        for i, target in enumerate(targets[1:], 2):
+                            original_center = target['center']
+                            confidence = target.get('confidence', 0.5)
+                            score = target.get('proximity_score', 0)
+                            
+                            # Calculate compensated coordinates
+                            # Estimate how much the world has shifted based on character movement
+                            dx = (initial_center[0] - original_center[0]) * movement_factor
+                            dy = (initial_center[1] - original_center[1]) * movement_factor
+                            
+                            compensated_x = int(original_center[0] + dx)
+                            compensated_y = int(original_center[1] + dy)
+                            compensated_center = (compensated_x, compensated_y)
+                            
+                            print(f"   Target {i}/{len(targets)}: Score={score:.1f}, Conf={confidence:.3f}")
+                            print(f"     Original: {original_center} → Compensated: {compensated_center}")
+                            
+                            if self.smart_click_stone(compensated_center, confidence):
+                                successful_clicks += 1
+                                print(f"   ✅ Target {i} clicked successfully")
+                            else:
+                                print(f"   ❌ Target {i} click failed")
+                            
+                            # Check for emergency stop
+                            if self.check_emergency_stop():
+                                print("   🛑 Emergency stop detected, aborting batch click")
+                                break
+                else:
+                    print(f"   ❌ Primary target click failed")
+        
+        print(f"🎯 Coordinate compensation batch click completed: {successful_clicks}/{len(targets)} successful")
+        return successful_clicks
+    
+    def ultra_instant_batch_click(self, targets):
+        """Ultra instant batch clicking - zero delays, maximum speed"""
+        if not targets:
+            return 0
+        
+        successful_clicks = 0
+        print(f"🚀 ULTRA INSTANT MODE: Clicking {len(targets)} targets with ZERO delays")
+        print(f"   DEBUG: Received {len(targets)} targets for batch clicking")
+        
+        # Click all targets as fast as humanly possible
+        for i, target in enumerate(targets, 1):
+            center = target['center']
+            confidence = target.get('confidence', 0.5)
+            score = target.get('proximity_score', 0)
+            
+            print(f"   Target {i}/{len(targets)}: Score={score:.1f}, Conf={confidence:.3f}, Clicking {center}")
+            
+            if self.ultra_fast_click(center, confidence):
+                successful_clicks += 1
+                print(f"   ✅ Target {i} clicked successfully")
+            else:
+                print(f"   ❌ Target {i} click failed")
+            
+            # Only check for emergency stop, no delays whatsoever
+            if self.check_emergency_stop():
+                print("   🛑 Emergency stop detected, aborting ultra instant click")
+                break
+        
+        print(f"⚡ ULTRA INSTANT BATCH COMPLETED: {successful_clicks}/{len(targets)} successful")
+        return successful_clicks
+    
+    def ultra_fast_click(self, center, confidence=0.0):
+        """Ultra fast clicking with absolute minimum delays - shift key is held globally"""
+        try:
+            x, y = center
+            print(f"⚡ ULTRA FAST: Targeting ({x}, {y}) conf={confidence:.3f}")
+            
+            # Validate coordinates
+            screen_width, screen_height = pyautogui.size()
+            safe_margin = 50
+            if (x < safe_margin or x > screen_width - safe_margin or 
+                y < safe_margin or y > screen_height - safe_margin):
+                print(f"⚠️ Skipping unsafe coordinates: ({x}, {y})")
+                return False
+            
+            # Minimal random offset
+            import random
+            offset_x = random.randint(-3, 3)
+            offset_y = random.randint(-3, 3)
+            
+            final_x = max(safe_margin, min(screen_width - safe_margin, x + offset_x))
+            final_y = max(safe_margin, min(screen_height - safe_margin, y + offset_y))
+            
+            # ULTRA FAST: Direct Windows API - shift key is already held globally
+            try:
+                import ctypes
+                user32 = ctypes.windll.user32
+                
+                # INSTANT: Move cursor and click with minimal delay for mouse positioning
+                user32.SetCursorPos(final_x, final_y)
+                
+                # Small delay to ensure mouse reaches position
+                time.sleep(0.01)  # 10ms delay for mouse positioning
+                
+                # Right click instantly (shift key is already held)
+                user32.mouse_event(0x0008, 0, 0, 0, 0)  # MOUSEEVENTF_RIGHTDOWN
+                user32.mouse_event(0x0010, 0, 0, 0, 0)  # MOUSEEVENTF_RIGHTUP
+                
+                print("   ⚡ ULTRA FAST: RightClick completed (shift held globally)")
+                return True
+                
+            except Exception as e:
+                print(f"   Ultra fast method failed: {e}")
+                return False
+            
+        except Exception as e:
+            print(f"❌ Ultra fast click failed: {e}")
+            return False
+    
     def detect_stones_with_ai(self):
         """Detect stones using AI model"""
         
@@ -322,236 +726,46 @@ class HybridAIStoneBot:
             
             print(f"   Final target: ({final_x}, {final_y}) [offset: {offset_x}, {offset_y}]")
             
-            # Get current mouse position to avoid sudden jumps
-            current_x, current_y = pyautogui.position()
-            print(f"   Current mouse: ({current_x}, {current_y})")
-            
-            # Calculate distance to avoid triggering fail-safe
-            distance = ((final_x - current_x) ** 2 + (final_y - current_y) ** 2) ** 0.5
-            print(f"   Distance to move: {distance:.0f}px")
-            
-            # If distance is too large, move in steps
-            if distance > 200:
-                print("   Large movement - using stepped approach")
-                # Move in multiple steps to avoid fail-safe
-                steps = max(2, int(distance / 150))
-                for i in range(1, steps + 1):
-                    step_x = current_x + (final_x - current_x) * i / steps
-                    step_y = current_y + (final_y - current_y) * i / steps
-                    pyautogui.moveTo(step_x, step_y, duration=0.1)
-                    time.sleep(0.05)
-                    print(f"     Step {i}/{steps}: ({step_x:.0f}, {step_y:.0f})")
-            else:
-                # Move to final position (human-like)
-                print("   Direct movement")
-                pyautogui.moveTo(final_x, final_y, duration=random.uniform(0.2, 0.4))
-            
-            # Verify final position
-            actual_x, actual_y = pyautogui.position()
-            print(f"   Mouse positioned at: ({actual_x}, {actual_y})")
-            
-            # Small delay before clicking
-            time.sleep(random.uniform(0.1, 0.2))
-            
-            # Hardware-level Shift + Right Click (for games with anti-cheat)
-            print("   Performing hardware-level Shift+Right click...")
-            
-            # Method 1: Direct Windows API with scan codes
+            # ULTRA FAST: Direct Windows API - shift key is already held globally
             try:
                 import ctypes
-                from ctypes import wintypes
-                print("   Trying direct Windows API with scan codes...")
-                
                 user32 = ctypes.windll.user32
-                kernel32 = ctypes.windll.kernel32
                 
-                # Get scan code for left shift (more reliable than virtual key)
-                MAPVK_VK_TO_VSC = 0
-                shift_scan = user32.MapVirtualKeyW(0xA0, MAPVK_VK_TO_VSC)  # VK_LSHIFT
-                
-                # Move cursor to position
+                # INSTANT: Move cursor and click with minimal delay for mouse positioning
                 user32.SetCursorPos(final_x, final_y)
-                time.sleep(0.05)
                 
-                # Press left shift using scan code (hardware level)
-                user32.keybd_event(0xA0, shift_scan, 0, 0)  # VK_LSHIFT down
-                time.sleep(0.25)  # Longer delay for game recognition
+                # Small delay to ensure mouse reaches position
+                time.sleep(0.01)  # 10ms delay for mouse positioning
                 
-                # Right mouse button down and up
+                # Right click instantly (shift key is already held globally)
                 user32.mouse_event(0x0008, 0, 0, 0, 0)  # MOUSEEVENTF_RIGHTDOWN
-                time.sleep(0.1)
                 user32.mouse_event(0x0010, 0, 0, 0, 0)  # MOUSEEVENTF_RIGHTUP
-                time.sleep(0.1)
                 
-                # Release left shift using scan code
-                user32.keybd_event(0xA0, shift_scan, 0x0002, 0)  # VK_LSHIFT up with KEYEVENTF_KEYUP
-                
-                print("   Method 1: Hardware-level scan code Shift+RightClick completed")
+                print("   ✅ ULTRA FAST: RightClick completed (shift held globally)")
+                return True
                 
             except Exception as e:
-                print(f"   Method 1 failed: {e}")
+                print(f"   Ultra fast method failed: {e}")
                 
-                # Method 2: Alternative - try different key combinations
+                # Fallback: Try alternative methods with minimal delays
                 try:
-                    print("   Trying alternative key combinations...")
-                    
-                    # Some games might expect different key combinations
-                    # Try Ctrl+Right click instead
                     import win32api
                     import win32con
                     
+                    # Fast fallback
                     win32api.SetCursorPos((final_x, final_y))
-                    time.sleep(0.05)
-                    
-                    # Try Ctrl+Right click (some games use this instead)
-                    win32api.keybd_event(win32con.VK_CONTROL, 0, 0, 0)
-                    time.sleep(0.2)
+                    win32api.keybd_event(win32con.VK_LSHIFT, 0, 0, 0)
                     win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-                    time.sleep(0.05)
                     win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-                    time.sleep(0.05)
-                    win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP, 0)
+                    win32api.keybd_event(win32con.VK_LSHIFT, 0, win32con.KEYEVENTF_KEYUP, 0)
                     
-                    print("   Method 2: Ctrl+RightClick completed (alternative)")
+                    print("   ✅ FALLBACK: Fast Shift+RightClick completed")
+                    return True
                     
                 except Exception as e2:
-                    print(f"   Method 2 failed: {e2}")
-                    
-                    # Method 3: PyAutoGUI with manual mouse down/up
-                    try:
-                        print("   Trying PyAutoGUI manual mouse control...")
-                        
-                        # Move to position first
-                        pyautogui.moveTo(final_x, final_y)
-                        time.sleep(0.05)
-                        
-                        # Press and hold shift
-                        pyautogui.keyDown('shiftleft')
-                        time.sleep(0.2)  # Longer delay for shift registration
-                        
-                        # Manual mouse down and up while shift is held
-                        pyautogui.mouseDown(button='right', _pause=False)
-                        time.sleep(0.05)
-                        pyautogui.mouseUp(button='right', _pause=False)
-                        time.sleep(0.05)
-                        
-                        # Release shift
-                        pyautogui.keyUp('shiftleft')
-                        print("   Method 3: PyAutoGUI manual LeftShift+RightClick completed")
-                    except Exception as e3:
-                        print(f"   Method 3 also failed: {e3}")
-                        
-                        # Method 4: Direct hardware simulation (for anti-cheat games)
-                        try:
-                            import ctypes
-                            from ctypes import wintypes
-                            print("   Trying direct hardware simulation...")
-                            
-                            # Get user32 and kernel32
-                            user32 = ctypes.windll.user32
-                            kernel32 = ctypes.windll.kernel32
-                            
-                            # Define INPUT structure for SendInput
-                            PUL = ctypes.POINTER(ctypes.c_ulong)
-                            
-                            class KeyBdInput(ctypes.Structure):
-                                _fields_ = [("wVk", ctypes.c_ushort),
-                                           ("wScan", ctypes.c_ushort),
-                                           ("dwFlags", ctypes.c_ulong),
-                                           ("time", ctypes.c_ulong),
-                                           ("dwExtraInfo", PUL)]
-                            
-                            class HardwareInput(ctypes.Structure):
-                                _fields_ = [("uMsg", ctypes.c_ulong),
-                                           ("wParamL", ctypes.c_short),
-                                           ("wParamH", ctypes.c_ushort)]
-                            
-                            class MouseInput(ctypes.Structure):
-                                _fields_ = [("dx", ctypes.c_long),
-                                           ("dy", ctypes.c_long),
-                                           ("mouseData", ctypes.c_ulong),
-                                           ("dwFlags", ctypes.c_ulong),
-                                           ("time", ctypes.c_ulong),
-                                           ("dwExtraInfo", PUL)]
-                            
-                            class Input_I(ctypes.Union):
-                                _fields_ = [("ki", KeyBdInput),
-                                           ("mi", MouseInput),
-                                           ("hi", HardwareInput)]
-                            
-                            class Input(ctypes.Structure):
-                                _fields_ = [("type", ctypes.c_ulong),
-                                           ("ii", Input_I)]
-                            
-                            # Constants
-                            INPUT_KEYBOARD = 1
-                            INPUT_MOUSE = 0
-                            KEYEVENTF_KEYUP = 0x0002
-                            MOUSEEVENTF_RIGHTDOWN = 0x0008
-                            MOUSEEVENTF_RIGHTUP = 0x0010
-                            VK_LSHIFT = 0xA0
-                            
-                            # Move mouse to position first
-                            user32.SetCursorPos(final_x, final_y)
-                            time.sleep(0.05)
-                            
-                            # Press Left Shift
-                            shift_down = Input(type=INPUT_KEYBOARD, ii=Input_I(ki=KeyBdInput(wVk=VK_LSHIFT)))
-                            user32.SendInputW(1, ctypes.byref(shift_down), ctypes.sizeof(Input))
-                            time.sleep(0.1)
-                            
-                            # Right mouse button down
-                            mouse_down = Input(type=INPUT_MOUSE, ii=Input_I(mi=MouseInput(dwFlags=MOUSEEVENTF_RIGHTDOWN)))
-                            user32.SendInputW(1, ctypes.byref(mouse_down), ctypes.sizeof(Input))
-                            time.sleep(0.05)
-                            
-                            # Right mouse button up
-                            mouse_up = Input(type=INPUT_MOUSE, ii=Input_I(mi=MouseInput(dwFlags=MOUSEEVENTF_RIGHTUP)))
-                            user32.SendInputW(1, ctypes.byref(mouse_up), ctypes.sizeof(Input))
-                            time.sleep(0.05)
-                            
-                            # Release Left Shift
-                            shift_up = Input(type=INPUT_KEYBOARD, ii=Input_I(ki=KeyBdInput(wVk=VK_LSHIFT, dwFlags=KEYEVENTF_KEYUP)))
-                            user32.SendInputW(1, ctypes.byref(shift_up), ctypes.sizeof(Input))
-                            
-                            print("   Method 4: Hardware simulation LeftShift+RightClick completed")
-                            
-                        except Exception as e4:
-                            print(f"   Method 4 failed: {e4}")
-                            
-                        # Method 5: Try just regular right-click (maybe game doesn't need shift)
-                        try:
-                            print("   Trying regular right-click (no modifier keys)...")
-                            import win32api
-                            import win32con
-                            
-                            win32api.SetCursorPos((final_x, final_y))
-                            time.sleep(0.1)
-                            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
-                            time.sleep(0.1)
-                            win32api.mouse_event(win32con.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
-                            
-                            print("   Method 5: Regular right-click completed")
-                        except Exception as e5:
-                            print(f"   Method 5 failed: {e5}")
-                            
-                            # Method 6: Try double-click or left-click as final test
-                            try:
-                                print("   Trying left-click as final test...")
-                                pyautogui.click(final_x, final_y)
-                                print("   Method 6: Left-click completed (testing)")
-                            except Exception as e6:
-                                print(f"   All methods failed: {e6}")
-                                print("   ❌ No click method worked - check game settings or permissions")
+                    print(f"   All methods failed: {e2}")
+                    return False
             
-            print(f"✅ Stone clicked successfully!")
-            
-            # Human-like delay between actions
-            delay = random.uniform(0.8, 1.5)
-            print(f"   Waiting {delay:.1f}s before next action...")
-            time.sleep(delay)
-            
-            return True
             
         except pyautogui.FailSafeException:
             print(f"🛑 PyAutoGUI fail-safe triggered! Mouse moved to corner.")
@@ -662,6 +876,9 @@ class HybridAIStoneBot:
     def perform_unstuck_actions(self):
         """Perform unstucking actions: left clicks + directional movement"""
         print("🔧 PERFORMING UNSTUCK ACTIONS...")
+        
+        # Release shift key during unstuck actions
+        self.release_shift_key()
         
         try:
             # Get current mouse position to return to later
@@ -872,6 +1089,9 @@ class HybridAIStoneBot:
                 # Check if it's time for detection
                 if current_time - last_detection_time >= self.detection_interval:
                     
+                    # Hold shift key for the entire detection cycle
+                    self.hold_shift_key()
+                    
                     print("🤖 Running AI stone detection...")
                     detections = self.detect_stones_with_ai()
                     last_detection_time = current_time
@@ -880,34 +1100,46 @@ class HybridAIStoneBot:
                         print(f"🎯 AI found {len(detections)} stones")
                         total_detections += len(detections)
                         
-                        # Click each stone with smart clicking
-                        for i, detection in enumerate(detections):
-                            center = detection['center']
-                            confidence = detection.get('confidence', 0.5)
+                        # Select best targets based on proximity (closest stones)
+                        best_targets = self.select_best_targets(detections, max_targets=self.batch_size)
+                        
+                        if best_targets:
+                            # Choose clicking strategy based on configuration
+                            if self.ultra_instant:
+                                # Ultra instant mode - zero delays, maximum speed
+                                batch_successful = self.ultra_instant_batch_click(best_targets)
+                            elif self.coordinate_compensation:
+                                # Use coordinate compensation method (most efficient)
+                                batch_successful = self.coordinate_compensation_batch_click(best_targets)
+                            elif self.use_adaptive_clicking:
+                                # Use adaptive clicking with re-detection
+                                batch_successful = self.adaptive_batch_click_stones(best_targets)
+                            else:
+                                # Use standard batch clicking
+                                batch_successful = self.batch_click_stones(best_targets)
                             
-                            print(f"   Stone {i+1}: confidence={confidence:.3f}, Shift+Right clicking {center}")
+                            successful_clicks += batch_successful
+                            total_clicks += len(best_targets)
                             
-                            # Smart Shift+Right click with anti-detection
-                            if self.smart_click_stone(center, confidence):
-                                successful_clicks += 1
-                            total_clicks += 1
+                            # Release shift key after batch clicking
+                            self.release_shift_key()
                             
-                            # Check for emergency stop between clicks
+                            # Check for emergency stop after batch
                             if self.check_emergency_stop():
                                 break
-                            
-                            # Variable delay between clicks
-                            import random
-                            delay = self.click_delay + random.uniform(-0.05, 0.1)
-                            time.sleep(delay)
                     
                     else:
                         print("🔍 No stones detected by AI")
+                        # Release shift key when no stones detected
+                        self.release_shift_key()
                 
                 time.sleep(0.3)  # Prevent excessive CPU usage
                 
         except KeyboardInterrupt:
             print("\n⏹️ Bot stopped by user")
+        
+        # Always release shift key when bot stops
+        self.release_shift_key()
         
         # Statistics
         runtime = time.time() - start_time
@@ -950,10 +1182,65 @@ def main():
         if interval:
             bot.detection_interval = float(interval)
         
+        batch_size = input("Batch size - targets per detection (default 5): ").strip()
+        if batch_size:
+            bot.batch_size = int(batch_size)
+        
+        adaptive = input("Use adaptive clicking to handle movement? (y/n, default y): ").strip().lower()
+        if adaptive == 'n':
+            bot.use_adaptive_clicking = False
+        
+        instant = input("Use instant clicking (no delays)? (y/n, default n): ").strip().lower()
+        if instant == 'y':
+            bot.instant_clicking = True
+        
+        # Choose clicking method
+        print("\nClicking methods:")
+        print("1. Coordinate compensation (recommended) - calculates movement offset")
+        print("2. Adaptive re-detection - re-runs AI after first click")
+        print("3. Standard batch - basic batch clicking")
+        print("4. ULTRA INSTANT - zero delays, maximum speed (no movement compensation)")
+        method = input("Choose method (1/2/3/4, default 1): ").strip()
+        
+        if method == '2':
+            bot.coordinate_compensation = False
+            bot.use_adaptive_clicking = True
+        elif method == '3':
+            bot.coordinate_compensation = False
+            bot.use_adaptive_clicking = False
+        elif method == '4':
+            bot.ultra_instant = True
+            bot.coordinate_compensation = False
+            bot.use_adaptive_clicking = False
+            bot.instant_clicking = True
+        # else: keep coordinate_compensation = True (default)
+        
+        if bot.coordinate_compensation and not bot.instant_clicking:
+            movement = input("Movement compensation factor (0.0-1.0, default 0.1): ").strip()
+            if movement:
+                bot.movement_factor = float(movement)
+        
         print(f"\n🎮 Starting hybrid AI bot:")
         print(f"   AI Model: {bot.workspace_name}/{bot.workflow_id}")
         print(f"   Confidence threshold: {bot.confidence_threshold}")
         print(f"   Detection interval: {bot.detection_interval}s")
+        print(f"   Batch size: {bot.batch_size} targets")
+        
+        if bot.ultra_instant:
+            method_name = "ULTRA INSTANT (Zero Delays)"
+        elif bot.coordinate_compensation:
+            method_name = "Coordinate Compensation"
+            if bot.instant_clicking:
+                method_name += " (Instant)"
+            else:
+                method_name += f" (Factor: {bot.movement_factor})"
+        elif bot.use_adaptive_clicking:
+            method_name = "Adaptive Re-detection"
+        else:
+            method_name = "Standard Batch"
+        
+        print(f"   Clicking method: {method_name}")
+        print(f"   Instant clicking: {'Enabled' if bot.instant_clicking else 'Disabled'}")
         print(f"   Max runtime: {max_runtime or 'Infinite'}")
         
         bot.run_hybrid_bot(max_runtime)
